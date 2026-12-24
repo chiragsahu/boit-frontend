@@ -33,14 +33,12 @@ export async function listBatches(): Promise<{ total: number; items: BatchSummar
 
 export async function createBatch(params: {
   files: File[];
-  title?: string;
   prompt: string;
 }): Promise<{ id: string; status: string }> {
   const form = new FormData();
   for (const file of params.files) {
     form.append("files", file);
   }
-  if (params.title?.trim()) form.append("title", params.title.trim());
   if (params.prompt.trim()) form.append("prompt", params.prompt.trim());
 
   const res = await fetch(`${API_BASE}/batches`, {
@@ -78,15 +76,22 @@ export function getExportUrl(batchId: string, format: "json" | "md" | "csv"): st
   return `${API_BASE}/batches/${encodeURIComponent(batchId)}/export?format=${format}`;
 }
 
+export interface StreamEvent {
+  batchId: string;
+  type: "batch_status" | "stage_update" | "document_update" | "completed" | "failed";
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
 export function subscribeBatchEvents(
   batchId: string,
-  onEvent: (event: { type: string; payload: Record<string, unknown> }) => void,
+  onEvent: (event: StreamEvent) => void,
   onError?: () => void,
 ): () => void {
   const source = new EventSource(`${API_BASE}/batches/${encodeURIComponent(batchId)}/events`);
   source.onmessage = (e) => {
     try {
-      const parsed = JSON.parse(e.data) as { type: string; payload: Record<string, unknown> };
+      const parsed = JSON.parse(e.data) as StreamEvent;
       onEvent(parsed);
       if (parsed.type === "completed" || parsed.type === "failed") {
         source.close();

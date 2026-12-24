@@ -81,11 +81,24 @@ export function BatchReportView({ batchId, onBack }: BatchReportViewProps) {
   const [activeTab, setActiveTab] = useState<"overview" | "financial" | "discrepancies" | "docs">(
     "overview",
   );
+  const [streamConnected, setStreamConnected] = useState(false);
+  const [activeStage, setActiveStage] = useState<string>("QUEUED");
+  const [fileStages, setFileStages] = useState<
+    Record<string, { stage: string; status: string; message?: string }>
+  >({});
+  const [streamLog, setStreamLog] = useState<
+    Array<{ ts: string; label: string; tone: "info" | "ok" | "err" }>
+  >([]);
   const [drawer, setDrawer] = useState<{
     title: string;
     note?: string | null;
     citations: Citation[];
   } | null>(null);
+
+  const pushLog = (label: string, tone: "info" | "ok" | "err" = "info") => {
+    const ts = new Date().toLocaleTimeString("en-US", { hour12: false });
+    setStreamLog((prev) => [...prev.slice(-39), { ts, label, tone }]);
+  };
 
   const loadData = async () => {
     try {
@@ -106,27 +119,119 @@ export function BatchReportView({ batchId, onBack }: BatchReportViewProps) {
   useEffect(() => {
     setLoading(true);
     setReport(null);
+    setStreamLog([]);
+    setFileStages({});
+    setActiveStage("QUEUED");
     void loadData();
 
+    setStreamConnected(true);
     const unsubscribe = subscribeBatchEvents(
       batchId,
       (ev) => {
-        if (ev.type === "completed" || ev.type === "failed") {
+        const p = ev.payload;
+        if (ev.type === "batch_status") {
+          const st = String(p.status ?? "PROCESSING");
+          setActiveStage(st);
+          if (st === "COMPLETED" || st === "PARTIAL" || st === "FAILED") {
+            setStreamConnected(false);
+          }
+          pushLog(`Batch status: ${st}`, st === "FAILED" ? "err" : "info");
+        } else if (ev.type === "stage_update") {
+          const stage = String(p.stage ?? "");
+          const status = String(p.status ?? "");
+          const docId = p.documentId ? String(p.documentId) : null;
+          const fileName = p.fileName ? String(p.fileName) : "";
+          const msg = p.message
+            ? String(p.message)
+            : `${fileName ? `${fileName} — ` : ""}${stage}: ${status}`;
+
+          if (docId) {
+            setFileStages((prev) => ({
+              ...prev,
+              [docId]: { stage, status, message: msg },
+            }));
+          } else if (stage) {
+            setActiveStage(status === "RUNNING" ? stage : `${stage}_${status}`);
+          }
+          pushLog(msg, status === "FAILED" ? "err" : status === "COMPLETED" ? "ok" : "info");
+        } else if (ev.type === "document_update") {
+          const docId = String(p.documentId ?? "");
+          const docStatus = String(p.status ?? "UPLOADED") as
+            | "UPLOADED"
+            | "PARSED"
+            | "ANALYZED"
+            | "FAILED";
+          setDetail((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              processedFiles:
+                typeof p.processedFiles === "number" ? p.processedFiles : prev.processedFiles,
+              documents: prev.documents.map((d) =>
+                d.id === docId
+                  ? {
+                      ...d,
+                      status: docStatus,
+                      errorMessage: p.errorMessage ? String(p.errorMessage) : d.errorMessage,
+                      confidenceScore:
+                        typeof p.confidenceScore === "number"
+                          ? p.confidenceScore
+                          : d.confidenceScore,
+                      validationAttempts:
+                        typeof p.validationAttempts === "number"
+                          ? p.validationAttempts
+                          : d.validationAttempts,
+                      financialCount:
+                        typeof p.financialCount === "number"
+                          ? p.financialCount
+                          : d.financialCount,
+                    }
+                  : d,
+              ),
+            };
+          });
+          if (p.message) {
+            pushLog(String(p.message), docStatus === "FAILED" ? "err" : "ok");
+          }
+        } else if (ev.type === "completed" || ev.type === "failed") {
+          setStreamConnected(false);
+          pushLog(
+            ev.type === "completed"
+              ? "Pipeline completed — loading collective report..."
+              : `Pipeline failed: ${String(p.errorMessage ?? "Unknown error")}`,
+            ev.type === "completed" ? "ok" : "err",
+          );
           void loadData();
-        } else {
-          void getBatchDetail(batchId).then(setDetail).catch(() => {});
         }
       },
       () => {
-        // Fallback polling if SSE closes early
-        const timer = window.setTimeout(() => {
-          void loadData();
-        }, 2000);
-        return () => window.clearTimeout(timer);
+        setStreamConnected(false);
       },
     );
 
-    return unsubscribe;
+    // Safety polling fallback so KPI cards always appear even if SSE drops or buffers
+    const pollInterval = window.setInterval(async () => {
+      try {
+        const b = await getBatchDetail(batchId);
+        setDetail(b);
+        if (b.status === "COMPLETED" || b.status === "PARTIAL") {
+          const r = await getBatchReport(batchId);
+          setReport(r);
+          setStreamConnected(false);
+          window.clearInterval(pollInterval);
+        } else if (b.status === "FAILED") {
+          setStreamConnected(false);
+          window.clearInterval(pollInterval);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 3000);
+
+    return () => {
+      unsubscribe();
+      window.clearInterval(pollInterval);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [batchId]);
 
@@ -229,38 +334,116 @@ export function BatchReportView({ batchId, onBack }: BatchReportViewProps) {
       {/* Live Pipeline Progress */}
       {(isRunning || detail?.status === "FAILED") && detail && (
         <div className="card" style={{ marginBottom: "1.25rem" }}>
-          <h2 className="section-title">
-            {isRunning ? (
-              <Loader2 size={18} color="#2563eb" />
-            ) : (
-              <ShieldAlert size={18} color="#dc2626" />
-            )}
-            Pipeline Progress ({detail.processedFiles}/{detail.totalFiles} docs processed)
-          </h2>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: "0.5rem",
+            }}
+          >
+            <h2 className="section-title" style={{ marginBottom: 0 }}>
+              {isRunning ? (
+                <Loader2 size={18} color="#2563eb" className="spin" />
+              ) : (
+                <ShieldAlert size={18} color="#dc2626" />
+              )}
+              Pipeline Stream ({detail.processedFiles}/{detail.totalFiles} docs processed)
+            </h2>
+            <div style={{ display: "flex", gap: "0.4rem", alignItems: "center" }}>
+              <span className="badge badge-slate">Stage: {activeStage}</span>
+              <span className={`badge ${streamConnected ? "badge-green" : "badge-slate"}`}>
+                {streamConnected ? "LIVE STREAM" : "CLOSED"}
+              </span>
+            </div>
+          </div>
+
+          <div className="progress-track">
+            <div
+              className="progress-fill"
+              style={{
+                width: `${Math.min(
+                  100,
+                  Math.round(
+                    ((detail.processedFiles || 0) / Math.max(1, detail.totalFiles)) * 100,
+                  ),
+                )}%`,
+              }}
+            />
+          </div>
+
           {detail.errorMessage && <div className="error-banner">{detail.errorMessage}</div>}
           <div className="list-stack">
-            {detail.documents.map((doc) => (
-              <div className="stage-row" key={doc.id}>
-                {doc.status === "ANALYZED" ? (
-                  <CheckCircle2 size={18} color="#059669" />
-                ) : doc.status === "FAILED" ? (
-                  <AlertTriangle size={18} color="#dc2626" />
-                ) : (
-                  <Clock size={18} color="#2563eb" />
-                )}
-                <div style={{ flex: 1 }}>
-                  <strong>{doc.originalName}</strong>{" "}
-                  <span className="badge badge-slate">{doc.docType}</span>
-                  {doc.errorMessage && (
-                    <div style={{ fontSize: "0.78rem", color: "var(--danger)" }}>
-                      {doc.errorMessage}
-                    </div>
+            {detail.documents.map((doc) => {
+              const liveStep = fileStages[doc.id];
+              return (
+                <div className="stage-row" key={doc.id}>
+                  {doc.status === "ANALYZED" ? (
+                    <CheckCircle2 size={18} color="#059669" />
+                  ) : doc.status === "FAILED" ? (
+                    <AlertTriangle size={18} color="#dc2626" />
+                  ) : liveStep?.status === "RUNNING" ? (
+                    <Loader2 size={18} color="#2563eb" className="spin" />
+                  ) : (
+                    <Clock size={18} color="#64748b" />
                   )}
+                  <div style={{ flex: 1 }}>
+                    <strong>{doc.originalName}</strong>{" "}
+                    <span className="badge badge-slate">{doc.docType}</span>
+                    {liveStep && (
+                      <span className="badge badge-blue" style={{ marginLeft: "0.35rem" }}>
+                        {liveStep.stage}: {liveStep.status}
+                      </span>
+                    )}
+                    {liveStep?.message && !doc.errorMessage && (
+                      <div className="muted" style={{ fontSize: "0.78rem", marginTop: "0.15rem" }}>
+                        {liveStep.message}
+                      </div>
+                    )}
+                    {doc.errorMessage && (
+                      <div style={{ fontSize: "0.78rem", color: "var(--danger)", marginTop: "0.15rem" }}>
+                        {doc.errorMessage}
+                      </div>
+                    )}
+                  </div>
+                  <span
+                    className={`badge ${
+                      doc.status === "ANALYZED"
+                        ? "badge-green"
+                        : doc.status === "FAILED"
+                          ? "badge-red"
+                          : "badge-blue"
+                    }`}
+                  >
+                    {doc.status}
+                  </span>
                 </div>
-                <span className="badge badge-blue">{doc.status}</span>
-              </div>
-            ))}
+              );
+            })}
           </div>
+
+          {streamLog.length > 0 && (
+            <div className="stream-log" aria-live="polite">
+              {streamLog.map((entry, idx) => (
+                <div className="stream-log-row" key={idx}>
+                  <span className="stream-log-ts">[{entry.ts}]</span>
+                  <span
+                    style={{
+                      color:
+                        entry.tone === "err"
+                          ? "#fca5a5"
+                          : entry.tone === "ok"
+                            ? "#6ee7b7"
+                            : "#e2e8f0",
+                    }}
+                  >
+                    {entry.label}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

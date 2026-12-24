@@ -45,7 +45,6 @@ function formatSize(bytes: number): string {
 export function UploadView({ onBatchCreated }: UploadViewProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [files, setFiles] = useState<File[]>([]);
-  const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [dragging, setDragging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -79,7 +78,7 @@ export function UploadView({ onBatchCreated }: UploadViewProps) {
 
     try {
       setSubmitting(true);
-      const created = await createBatch({ files, title, prompt });
+      const created = await createBatch({ files, prompt });
       onBatchCreated(created.id);
     } catch (err) {
       setError((err as Error).message);
@@ -101,19 +100,6 @@ export function UploadView({ onBatchCreated }: UploadViewProps) {
 
       <form className="card" onSubmit={handleSubmit}>
         {error && <div className="error-banner">{error}</div>}
-
-        <div style={{ marginBottom: "1.15rem" }}>
-          <label className="form-label" htmlFor="batch-title">
-            Analysis Title <span className="muted">(optional)</span>
-          </label>
-          <input
-            id="batch-title"
-            className="input"
-            placeholder="e.g., Q4 Vendor Invoice Reconciliation"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-          />
-        </div>
 
         <div style={{ marginBottom: "1.25rem" }}>
           <label className="form-label" htmlFor="user-prompt">
